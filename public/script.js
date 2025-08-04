@@ -1,0 +1,2374 @@
+﻿// Initialize the application when the DOM is fully loaded
+document.addEventListener('DOMContentLoaded', () => {
+    // DOM Elements
+    const chatMessages = document.getElementById('chat-messages');
+    const userMessageInput = document.getElementById('user-message');
+    const sendButton = document.getElementById('send-btn');
+    const languageSelector = document.getElementById('language');
+    const reportContent = document.getElementById('report-content');
+    const downloadPdfButton = document.getElementById('download-pdf');
+    const emergencyModal = document.getElementById('emergency-modal');
+    const closeModalButton = document.querySelector('.close-modal');
+    const callEmergencyButton = document.getElementById('call-emergency');
+    const closeAlertButton = document.getElementById('close-alert');
+
+    let GROQ_API_KEY = '';
+    let PERPLEXITY_API_KEY = '';
+    let GEMINI_API_KEY = '';
+    
+    // Enhanced logging system
+    const Logger = {
+        info: (message, data = {}) => {
+            console.log(`[INFO] ${new Date().toISOString()} - ${message}`, data);
+        },
+        warn: (message, data = {}) => {
+            console.warn(`[WARN] ${new Date().toISOString()} - ${message}`, data);
+        },
+        error: (message, error = {}) => {
+            console.error(`[ERROR] ${new Date().toISOString()} - ${message}`, error);
+        },
+        debug: (message, data = {}) => {
+            console.debug(`[DEBUG] ${new Date().toISOString()} - ${message}`, data);
+        }
+    };
+
+    async function fetchAPIKeys() {
+        try {
+            Logger.info('Fetching API keys from server');
+
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 10000);
+
+            const response = await fetch('/api/keys', {
+                method: 'GET',
+                signal: controller.signal,
+                headers: {
+                    'Accept': 'application/json',
+                    'Content-Type': 'application/json'
+                }
+            });
+
+            clearTimeout(timeoutId);
+
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+            }
+
+            const keys = await response.json();
+
+            if (typeof keys !== 'object' || keys === null) {
+                throw new Error('Invalid API keys response format');
+            }
+
+            GROQ_API_KEY = keys.groq || '';
+            PERPLEXITY_API_KEY = keys.perplexity || '';
+            GEMINI_API_KEY = keys.gemini || '';
+
+            Logger.info('API keys fetched successfully', {
+                groq: !!GROQ_API_KEY,
+                perplexity: !!PERPLEXITY_API_KEY,
+                gemini: !!GEMINI_API_KEY
+            });
+
+        } catch (error) {
+            Logger.error('Failed to fetch API keys', error);
+
+            if (error.name === 'AbortError') {
+                Logger.warn('API key fetch timed out, using fallback configuration');
+            } else {
+                Logger.warn('Using fallback API configuration due to fetch error');
+            }
+        }
+    }
+
+    // Application State
+const state = {
+    conversation: [],
+    currentLanguage: 'english',
+    userName: '',
+    userLocation: '',
+    userAge: '',
+    userGender: '',
+    symptomData: {},
+    assessmentComplete: false,
+    reportGenerated: false,
+    emergencyDetected: false,
+    pendingPdfGeneration: false,
+    autoGeneratingPDF: false
+};
+
+    // Emergency Keywords
+    const emergencyKeywords = [
+        'chest pain', 'heart attack', 'stroke', 'unconscious', 'unconsciousness',
+        'not breathing', 'trouble breathing', 'difficulty breathing', 'severe bleeding',
+        'uncontrolled bleeding', 'seizure', 'seizures', 'suicide', 'poisoning'
+    ];
+
+    // Function to update symptom data for the report
+    function updateSymptomData(message) {
+        if (!state.symptomData.timeline) {
+            state.symptomData.timeline = [];
+        }
+        
+        // Extract temporal information
+        const timeKeywords = [
+            'yesterday', 'today', 'last week', 'last month', 'since',
+            'started', 'began', 'hours ago', 'days ago', 'weeks ago'
+        ];
+        
+        for (const keyword of timeKeywords) {
+            if (message.toLowerCase().includes(keyword)) {
+                state.symptomData.timeline.push({
+                    time: keyword,
+                    description: message
+                });
+                break;
+            }
+        }
+
+        // Track symptoms mentioned
+        if (!state.symptomData.symptoms) {
+            state.symptomData.symptoms = [];
+        }
+        state.symptomData.symptoms.push(message);
+
+        // Extract severity indicators
+        const severityKeywords = {
+            mild: ['mild', 'slight', 'minor'],
+            moderate: ['moderate', 'medium', 'uncomfortable'],
+            severe: ['severe', 'intense', 'extreme', 'worst']
+        };
+
+        for (const [severity, keywords] of Object.entries(severityKeywords)) {
+            if (keywords.some(keyword => message.toLowerCase().includes(keyword))) {
+                state.symptomData.severity = severity;
+                break;
+            }
+        }
+    }
+
+    // Function to identify red flags in symptoms
+    function identifyRedFlags(message) {
+        const redFlags = [];
+        const lowerMessage = message.toLowerCase();
+
+        const redFlagKeywords = [
+            { keyword: 'severe chest pain', flag: 'Severe chest pain - possible cardiac event' },
+            { keyword: 'chest pain', flag: 'Chest pain reported' },
+            { keyword: 'difficulty breathing', flag: 'Breathing difficulties' },
+            { keyword: 'trouble breathing', flag: 'Breathing troubles' },
+            { keyword: 'shortness of breath', flag: 'Shortness of breath' },
+            { keyword: 'severe headache', flag: 'Severe headache' },
+            { keyword: 'sudden headache', flag: 'Sudden onset headache' },
+            { keyword: 'high fever', flag: 'High fever reported' },
+            { keyword: 'severe pain', flag: 'Severe pain reported' },
+            { keyword: 'blood in', flag: 'Blood in bodily fluids' },
+            { keyword: 'bleeding', flag: 'Bleeding reported' },
+            { keyword: 'unconscious', flag: 'Loss of consciousness' },
+            { keyword: 'seizure', flag: 'Seizure activity' },
+            { keyword: 'stroke', flag: 'Possible stroke symptoms' },
+            { keyword: 'heart attack', flag: 'Possible heart attack' }
+        ];
+
+        redFlagKeywords.forEach(item => {
+            if (lowerMessage.includes(item.keyword)) {
+                redFlags.push(item.flag);
+            }
+        });
+
+        return redFlags;
+    }
+
+    // Function to extract and format vital signs from message
+    function formatVitalSigns(message) {
+        const vitals = [];
+        const lowerMessage = message.toLowerCase();
+
+        // Blood pressure patterns
+        const bpPattern = /(\d{2,3})\/(\d{2,3})/g;
+        const bpMatches = message.match(bpPattern);
+        if (bpMatches) {
+            bpMatches.forEach(bp => {
+                vitals.push(`Blood Pressure: ${bp} mmHg`);
+            });
+        }
+
+        // Temperature patterns
+        const tempPattern = /(\d{2,3}(?:\.\d)?)\s*(?:°f|°c|degrees|fever)/gi;
+        const tempMatches = message.match(tempPattern);
+        if (tempMatches) {
+            tempMatches.forEach(temp => {
+                vitals.push(`Temperature: ${temp}`);
+            });
+        }
+
+        // Heart rate patterns
+        const hrPattern = /(?:heart rate|pulse|hr)\s*:?\s*(\d{2,3})/gi;
+        const hrMatches = message.match(hrPattern);
+        if (hrMatches) {
+            hrMatches.forEach(hr => {
+                const rate = hr.match(/\d{2,3}/)[0];
+                vitals.push(`Heart Rate: ${rate} bpm`);
+            });
+        }
+
+        // Weight patterns
+        const weightPattern = /(?:weight|weigh)\s*:?\s*(\d{2,3}(?:\.\d)?)\s*(?:kg|kgs|pounds|lbs)/gi;
+        const weightMatches = message.match(weightPattern);
+        if (weightMatches) {
+            weightMatches.forEach(weight => {
+                vitals.push(`Weight: ${weight}`);
+            });
+        }
+
+        return vitals;
+    }
+
+    // Input validation and sanitization
+    function validateAndSanitizeInput(input) {
+        if (!input || typeof input !== 'string') {
+            throw new Error('Invalid input: must be a non-empty string');
+        }
+
+        // Remove potentially dangerous characters
+        let sanitized = input.trim();
+
+        // Remove HTML tags
+        sanitized = sanitized.replace(/<[^>]*>/g, '');
+
+        // Remove script tags and javascript
+        sanitized = sanitized.replace(/javascript:/gi, '');
+        sanitized = sanitized.replace(/on\w+\s*=/gi, '');
+
+        // Limit length
+        if (sanitized.length > 2000) {
+            sanitized = sanitized.substring(0, 2000);
+        }
+
+        // Check for minimum length
+        if (sanitized.length < 1) {
+            throw new Error('Input too short');
+        }
+
+        return sanitized;
+    }
+
+    // Helper function to check for emergencies and extract data
+    function checkEmergencyAndExtractData(message) {
+        try {
+            // Validate and sanitize input
+            const sanitizedMessage = validateAndSanitizeInput(message);
+
+            // Update symptom data for report
+            updateSymptomData(sanitizedMessage);
+
+            // Check for emergencies first
+            if (emergencyKeywords.some(keyword => sanitizedMessage.toLowerCase().includes(keyword))) {
+                state.emergencyDetected = true;
+                showEmergencyModal();
+                return "⚠️ This appears to be a medical emergency. Please seek immediate medical attention. I've opened an emergency alert with important information.";
+            }
+
+            // Check for red flags
+            const redFlags = identifyRedFlags(sanitizedMessage);
+            if (redFlags.length > 0) {
+                state.symptomData.redFlags = redFlags;
+            }
+
+            // Extract vital signs if mentioned
+            const vitals = formatVitalSigns(sanitizedMessage);
+            if (vitals.length > 0) {
+                state.symptomData.vitalSigns = vitals;
+            }
+
+            return null; // No emergency detected
+        } catch (error) {
+            console.error('Error in emergency check:', error);
+            return "I'm sorry, there was an issue processing your message. Please try rephrasing it.";
+        }
+    }
+
+    // Function to collect user information and provide professional medical consultation
+    async function collectUserInformation() {
+        state.userName = '';
+        state.userAge = '';
+        state.userGender = '';
+        state.userLocation = '';
+        
+        const questions = [
+            { key: 'userName', question: "Hello, I'm Dr. Arogya. Could you please tell me your name?" },
+            { key: 'userAge', question: "Thank you. To provide you with the most accurate medical advice, what is your age?" },
+            { key: 'userGender', question: "And your gender? (Male/Female/Other)" },
+            { key: 'userLocation', question: "Which city are you currently in? This helps me understand regional health factors." }
+        ];
+
+        for (const q of questions) {
+            await new Promise(resolve => {
+                addAIMessage(q.question);
+                
+                // Create a one-time event handler for this specific question
+                const handleResponse = async (event) => {
+                    const response = userMessageInput.value.trim();
+                    if (response) {
+                        // Remove the event listeners first
+                        userMessageInput.removeEventListener('keydown', handleKeyDown);
+                        sendButton.removeEventListener('click', handleClick);
+                        
+                        state[q.key] = response;
+                        addUserMessage(response);
+                        userMessageInput.value = '';
+                        
+                        // Add appropriate follow-up responses based on the information provided
+                        if (q.key === 'userAge') {
+                            const age = parseInt(response);
+                            if (age < 18) {
+                                await new Promise(r => setTimeout(r, 500)); // Small delay for natural feel
+                                addAIMessage("I notice you're under 18. Please ensure you have a parent or guardian with you during this consultation.");
+                            }
+                        }
+                        
+                        resolve();
+                    }
+                };
+
+                // Separate event handler functions that we can remove later
+                const handleKeyDown = (event) => {
+                    if (event.key === 'Enter' && !event.shiftKey) {
+                        event.preventDefault();
+                        handleResponse(event);
+                    }
+                };
+
+                const handleClick = () => handleResponse({ target: userMessageInput });
+
+                // Add the event listeners
+                userMessageInput.addEventListener('keydown', handleKeyDown);
+                sendButton.addEventListener('click', handleClick);
+            });
+        }
+
+        // Professional doctor-like introduction after collecting information
+        const greeting = `
+Thank you ${state.userName}. I've noted that you're a ${state.userAge}-year-old ${state.userGender.toLowerCase()} from ${state.userLocation}. 
+
+As your health care provider today, I'll need to understand your symptoms in detail. Please describe what's bothering you, including:
+- When did your symptoms start?
+- How severe are they?
+- Any specific triggers you've noticed?
+- Any previous medical conditions?
+
+This will help me provide you with the most accurate assessment.`;
+
+        addAIMessage(greeting);
+    }
+
+    // Setup the main message handler for the consultation
+    function setupMessageHandler() {
+        const handleMainChat = async (event) => {
+            if ((event.key === 'Enter' && !event.shiftKey) || event.type === 'click') {
+                event.preventDefault();
+                const message = userMessageInput.value.trim();
+                if (message) {
+                    addUserMessage(message);
+                    userMessageInput.value = '';
+                    
+                    // Show typing indicator
+                    const typingIndicator = document.createElement('div');
+                    typingIndicator.className = 'message ai-message typing';
+                    typingIndicator.innerHTML = '<div class="avatar"><i class="fas fa-user-md"></i></div><div class="message-content">Typing...</div>';
+                    chatMessages.appendChild(typingIndicator);
+                    
+                    try {
+                        // Process the message and get AI response
+                        const response = await processUserMessage(message);
+                        chatMessages.removeChild(typingIndicator);
+                        addAIMessage(response);
+                    } catch (error) {
+                        console.error('Error processing message:', error);
+                        chatMessages.removeChild(typingIndicator);
+                        addAIMessage("I apologize, but I encountered an error processing your message. Could you please rephrase or try again?");
+                    }
+                }
+            }
+        };
+
+        userMessageInput.addEventListener('keydown', handleMainChat);
+        sendButton.onclick = handleMainChat;
+    }
+
+    // Initialize the chat with a welcome message
+    async function initChat() {
+        // Fetch API keys first
+        await fetchAPIKeys();
+        
+        // Verify PDF libraries are loaded correctly
+        console.log('Verifying PDF libraries on initialization...');
+        
+        // Start user information collection
+        await collectUserInformation();
+        
+        // Ensure libraries are loaded with a delay to allow scripts to initialize
+        setTimeout(async () => {
+            // Check if both libraries are loaded properly
+            if (!window.jspdf || !window.jspdf.jsPDF || !window.html2canvas) {
+                console.log('PDF libraries not fully loaded during initialization, attempting to load them now...');
+                
+                // Use our improved loadPdfLibraries function which returns a promise
+                const librariesLoaded = await loadPdfLibraries();
+                
+                if (!librariesLoaded) {
+                    console.warn('PDF libraries failed to load. PDF functionality may be limited.');
+                    // Update the download button to indicate potential issues
+                    const downloadBtn = document.getElementById('download-pdf');
+                    if (downloadBtn) {
+                        downloadBtn.innerHTML = '<i class="fas fa-download"></i> Try PDF Download';
+                    }
+                    // Make the text download option more prominent
+                    const textBtn = document.getElementById('download-text');
+                    if (textBtn) {
+                        textBtn.style.fontWeight = 'bold';
+                        textBtn.innerHTML = '<i class="fas fa-file-alt"></i> Download Text Report (Recommended)';
+                    }
+                } else {
+                    console.log('All PDF libraries successfully loaded');
+                }
+            } else {
+                console.log('All PDF libraries successfully verified during initialization');
+            }
+        }, 1000); // Added delay to ensure scripts are fully loaded
+        
+        addAIMessage("Hi, I'm Dr. Arogya, your health companion. Tell me what's bothering you today?");
+    }
+    
+    // Function to load PDF libraries if they're not loaded properly
+function loadPdfLibraries() {
+    console.log('Attempting to load PDF libraries...');
+    
+    // Create a promise to track when both libraries are loaded
+    return new Promise((resolve) => {
+        // Function to check if both libraries are loaded
+        const checkLibraries = () => {
+            // Check if jsPDF is available in any of the possible locations
+            const jsPdfAvailable = (
+                (window.jspdf && window.jspdf.jsPDF) || 
+                (window.jsPDF) || 
+                (typeof jspdf !== 'undefined' && jspdf.jsPDF)
+            );
+            
+            // Check if html2canvas is available
+            const html2canvasAvailable = (
+                window.html2canvas || 
+                (typeof html2canvas !== 'undefined')
+            );
+            
+            console.log('Library check:', {
+                jsPdfAvailable,
+                html2canvasAvailable
+            });
+            
+            if (jsPdfAvailable && html2canvasAvailable) {
+                // Make sure jspdf is available in the expected location
+                if (!window.jspdf && typeof jspdf !== 'undefined') {
+                    window.jspdf = jspdf;
+                    console.log('Set window.jspdf from global jspdf');
+                } else if (!window.jspdf && window.jsPDF) {
+                    window.jspdf = { jsPDF: window.jsPDF };
+                    console.log('Set window.jspdf from window.jsPDF');
+                }
+                
+                // Make sure html2canvas is available in the expected location
+                if (!window.html2canvas && typeof html2canvas !== 'undefined') {
+                    window.html2canvas = html2canvas;
+                    console.log('Set window.html2canvas from global html2canvas');
+                }
+                
+                console.log('Both libraries loaded successfully');
+                resolve(true);
+                return true;
+            }
+            return false;
+        };
+        
+        // Check immediately if both libraries are already loaded
+        if (checkLibraries()) return;
+        
+        // Try to load from CDN with fallbacks
+        const loadScript = (url, callback) => {
+            const script = document.createElement('script');
+            script.src = url;
+            script.onload = callback;
+            script.onerror = (e) => {
+                console.error(`Failed to load script from ${url}`, e);
+                if (url.includes('cdnjs')) {
+                    // Try unpkg as fallback
+                    const unpkgUrl = url.replace(
+                        'cdnjs.cloudflare.com/ajax/libs',
+                        'unpkg.com'
+                    ).replace('@2.5.1/jspdf.umd.min.js', '@2.5.1/dist/jspdf.umd.min.js');
+                    console.log(`Trying fallback URL: ${unpkgUrl}`);
+                    loadScript(unpkgUrl, callback);
+                } else if (url.includes('unpkg')) {
+                    // Try jsdelivr as second fallback
+                    const jsdelivrUrl = url.replace(
+                        'unpkg.com',
+                        'cdn.jsdelivr.net/npm'
+                    );
+                    console.log(`Trying second fallback URL: ${jsdelivrUrl}`);
+                    loadScript(jsdelivrUrl, callback);
+                }
+            };
+            document.head.appendChild(script);
+        };
+        
+        // Load jsPDF
+        if (!window.jspdf || !window.jspdf.jsPDF) {
+            loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js', () => {
+                console.log('jsPDF script loaded');
+                // Try to make jsPDF available globally
+                if (typeof jspdf !== 'undefined') {
+                    window.jspdf = jspdf;
+                    console.log('Set jspdf from global scope');
+                }
+                checkLibraries();
+            });
+        }
+        
+        // Load html2canvas
+        if (!window.html2canvas) {
+            loadScript('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js', () => {
+                console.log('html2canvas script loaded');
+                // Try to make html2canvas available globally
+                if (typeof html2canvas !== 'undefined') {
+                    window.html2canvas = html2canvas;
+                    console.log('Set html2canvas from global scope');
+                }
+                checkLibraries();
+            });
+        }
+        
+        // Double check after a delay in case onload events don't fire correctly
+        setTimeout(() => {
+            console.log('Verifying libraries after loading attempt:', {
+                jspdf: window.jspdf ? 'Loaded' : 'Not loaded',
+                jsPDF: window.jspdf && window.jspdf.jsPDF ? 'Loaded' : 'Not loaded',
+                html2canvas: window.html2canvas ? 'Loaded' : 'Not loaded'
+            });
+            
+            // Final check and fallback
+            if (!checkLibraries()) {
+                console.warn('Libraries failed to load after timeout, resolving with failure');
+                resolve(false);
+            } else if (state.pendingPdfGeneration) {
+                console.log('Libraries verified, retrying PDF generation...');
+                state.pendingPdfGeneration = false;
+                generatePDF();
+            }
+        }, 2000);
+    });
+}
+
+    // Event Listeners
+    sendButton.addEventListener('click', handleUserMessage);
+    userMessageInput.addEventListener('keypress', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            handleUserMessage();
+        }
+    });
+
+    languageSelector.addEventListener('change', (e) => {
+        state.currentLanguage = e.target.value;
+        translateInterface(state.currentLanguage);
+    });
+
+    downloadPdfButton.addEventListener('click', async function(e) {
+        // Check if PDF libraries are loaded
+        if (window.jspdf && window.jspdf.jsPDF && window.html2canvas) {
+            generatePDF();
+        } else {
+            console.warn('PDF libraries not loaded, attempting to load them now...');
+            
+            // Show loading message
+            const loadingMessage = document.createElement('div');
+            loadingMessage.className = 'loading-message';
+            loadingMessage.textContent = 'Loading PDF libraries...';
+            document.body.appendChild(loadingMessage);
+            
+            // Ask user if they want to try again or use alternative download
+            if (confirm('PDF generation libraries need to be loaded. Would you like to continue?')) {
+                // Use our improved loadPdfLibraries function which returns a promise
+                const librariesLoaded = await loadPdfLibraries();
+                
+                // Remove loading message
+                document.body.removeChild(loadingMessage);
+                
+                if (librariesLoaded) {
+                    generatePDF();
+                } else {
+                    alert('PDF libraries could not be loaded. A text version will be downloaded instead.');
+                    offerTextDownload();
+                }
+            } else {
+                // Remove loading message
+                document.body.removeChild(loadingMessage);
+                
+                // Offer a text download as fallback
+                offerTextDownload();
+            }
+        }
+    });
+    closeModalButton.addEventListener('click', () => emergencyModal.style.display = 'none');
+    closeAlertButton.addEventListener('click', () => emergencyModal.style.display = 'none');
+    callEmergencyButton.addEventListener('click', callEmergencyServices);
+    
+    // Add event listener for text download button
+    document.getElementById('download-text').addEventListener('click', offerTextDownload);
+
+    // Handle user message submission
+    function handleUserMessage() {
+        const message = userMessageInput.value.trim();
+        if (!message) return;
+
+        // Add user message to chat
+        addUserMessage(message);
+        userMessageInput.value = '';
+
+        // Check for emergency keywords
+        if (checkForEmergency(message)) {
+            state.emergencyDetected = true;
+            showEmergencyAlert();
+        }
+
+        // Add message to conversation history
+        state.conversation.push({ role: 'user', content: message });
+
+        // Extract user info if not already collected
+        extractUserInfo(message);
+
+        // Check if we were waiting for user info after assessment and now have it
+        if (state.assessmentComplete && !state.reportGenerated) {
+            // Extract user info from the current message
+            const previousUserName = state.userName;
+            const previousUserAge = state.userAge;
+            const previousUserGender = state.userGender;
+            
+            extractUserInfo(message);
+            
+            // Log what information was extracted or already present
+            console.log('User info status:', {
+                name: { before: previousUserName, after: state.userName, extracted: previousUserName !== state.userName },
+                age: { before: previousUserAge, after: state.userAge, extracted: previousUserAge !== state.userAge },
+                gender: { before: previousUserGender, after: state.userGender, extracted: previousUserGender !== state.userGender }
+            });
+            
+            // Check if we now have all required information
+            if (state.userName && state.userAge && state.userGender) {
+                // Find the assessment response in the conversation history
+                let assessmentContent = null;
+                for (let i = state.conversation.length - 1; i >= 0; i--) {
+                    const entry = state.conversation[i];
+                    if (entry.role === 'assistant' && 
+                        (entry.content.includes('🧾 Symptom Summary') || 
+                         entry.content.includes('🧠 Possible Non-Diagnostic Explanation'))) {
+                        assessmentContent = entry.content;
+                        break;
+                    }
+                }
+                
+                if (assessmentContent) {
+                    // Generate the report with the collected user information
+                    updateReportContent(assessmentContent);
+                    
+                    // Confirm to the user that their report is ready and automatically generate PDF
+                    setTimeout(() => {
+                        const confirmMessage = `Thank you, ${state.userName}. Your medical report has been generated and is being downloaded automatically.`;
+                        addAIMessage(confirmMessage);
+                        state.conversation.push({ role: 'assistant', content: confirmMessage });
+                        
+                        // Automatically generate and download the PDF
+                        setTimeout(() => {
+                            // Set flag to indicate automatic PDF generation
+                            state.autoGeneratingPDF = true;
+                            generatePDF();
+                            // Reset the flag after generation
+                            setTimeout(() => {
+                                state.autoGeneratingPDF = false;
+                            }, 1000);
+                        }, 500);
+                    }, 1000);
+                } else {
+                    console.error('Assessment content not found in conversation history');
+                }
+            } else {
+                // If we still don't have all required info, remind the user what's missing
+                let missingInfo = [];
+                if (!state.userName) missingInfo.push("name");
+                if (!state.userAge) missingInfo.push("age");
+                if (!state.userGender) missingInfo.push("gender/sex");
+                
+                if (missingInfo.length > 0 && message.length < 50) {
+                    // Only remind if the user's message is short (likely just answering with partial info)
+                    setTimeout(() => {
+                        const reminderMessage = `I still need your ${missingInfo.join(", ")} to complete your medical report. Please provide this information.`;
+                        addAIMessage(reminderMessage);
+                        state.conversation.push({ role: 'assistant', content: reminderMessage });
+                    }, 1000);
+                }
+            }
+        }
+
+        // Process the message and get AI response
+        processUserMessage(message);
+    }
+
+    // Process user message and generate AI response
+    async function processUserMessage(message) {
+        try {
+            // Validate input
+            if (!message || typeof message !== 'string' || message.trim().length === 0) {
+                throw new Error('Invalid message input');
+            }
+
+            // Sanitize message
+            const sanitizedMessage = message.trim().substring(0, 2000); // Limit length
+
+            // Check for emergencies and extract data first
+            const emergencyResponse = checkEmergencyAndExtractData(sanitizedMessage);
+            if (emergencyResponse) {
+                return emergencyResponse;
+            }
+
+            // Show typing indicator
+            const typingIndicator = addTypingIndicator();
+
+            // Extract user info from the message before sending to AI
+            extractUserInfo(sanitizedMessage);
+
+            // Try multiple AI providers with fallbacks
+            let response;
+            let lastError;
+
+            // Try Groq first (with multiple models)
+            if (GROQ_API_KEY) {
+                try {
+                    response = await getGroqResponse(sanitizedMessage);
+                } catch (error) {
+                    console.error('Groq failed:', error.message);
+                    lastError = error;
+                }
+            }
+
+            // Fallback to Perplexity if Groq fails
+            if (!response && PERPLEXITY_API_KEY) {
+                try {
+                    response = await getPerplexityResponse(sanitizedMessage);
+                } catch (error) {
+                    console.error('Perplexity failed:', error.message);
+                    lastError = error;
+                }
+            }
+
+            // Fallback to Gemini if others fail
+            if (!response && GEMINI_API_KEY) {
+                try {
+                    response = await getGeminiResponse(sanitizedMessage);
+                } catch (error) {
+                    console.error('Gemini failed:', error.message);
+                    lastError = error;
+                }
+            }
+
+            // Remove typing indicator
+            removeTypingIndicator(typingIndicator);
+
+            if (response) {
+                // Update conversation history
+                state.conversation.push(
+                    { role: 'user', content: sanitizedMessage },
+                    { role: 'assistant', content: response }
+                );
+
+                // Process and display the AI response
+                processAIResponse(response);
+                return response;
+            } else {
+                throw lastError || new Error('All AI providers failed');
+            }
+
+            // Remove typing indicator
+            removeTypingIndicator(typingIndicator);
+
+            // Process and display the AI response
+            processAIResponse(response);
+
+        } catch (error) {
+            console.error('Error processing message after retries:', error);
+            removeTypingIndicator();
+            
+            // Provide a more helpful error message
+            const errorMessage = "I apologize for the technical difficulty. Our system is experiencing a temporary issue. "
+                + "Your information has been saved, and you can continue our conversation. "
+                + "What else would you like to tell me about your symptoms?";
+            
+            addAIMessage(errorMessage);
+            state.conversation.push({ role: 'assistant', content: errorMessage });
+            
+            // If assessment is complete and we have user info but encountered an error,
+            // offer a manual PDF generation option
+            if (state.assessmentComplete && state.userName && state.userAge && state.userGender) {
+                setTimeout(() => {
+                    const manualPdfMessage = "If you'd like to download your medical report now, please click the 'Download Report' button below.";
+                    addAIMessage(manualPdfMessage);
+                    
+                    // Add a manual PDF generation button to the message
+                    const lastMessage = document.querySelector('.message.ai:last-child .message-content');
+                    if (lastMessage) {
+                        const manualPdfButton = document.createElement('button');
+                        manualPdfButton.className = 'manual-pdf-button';
+                        manualPdfButton.innerHTML = '<i class="fas fa-file-pdf"></i> Download Report';
+                        manualPdfButton.onclick = generatePDF;
+                        lastMessage.appendChild(manualPdfButton);
+                    }
+                }, 1000);
+            }
+        }
+    }
+
+    // Groq API models in order of preference (best to fallback)
+    const GROQ_MODELS = [
+        'llama-3.1-70b-versatile',  // Best model
+        'llama3-70b-8192',          // Backup
+        'llama-3.1-8b-instant',     // Fast fallback
+        'mixtral-8x7b-32768',       // Alternative
+        'gemma-7b-it'               // Last resort
+    ];
+
+    // Enhanced Groq API with multiple model fallbacks
+    async function getGroqResponse(message) {
+        if (!GROQ_API_KEY) {
+            throw new Error('Groq API key not available');
+        }
+
+        const prompt = createMedicalPrompt(message);
+
+        for (let i = 0; i < GROQ_MODELS.length; i++) {
+            const model = GROQ_MODELS[i];
+            try {
+                console.log(`Trying Groq model: ${model}`);
+                const response = await callGroqAPI(prompt, model);
+                console.log(`Success with model: ${model}`);
+                return response;
+            } catch (error) {
+                console.error(`Model ${model} failed:`, error.message);
+
+                // If this is the last model, throw the error
+                if (i === GROQ_MODELS.length - 1) {
+                    throw new Error(`All Groq models failed. Last error: ${error.message}`);
+                }
+
+                // Wait a bit before trying the next model
+                await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+        }
+    }
+
+    // Call Groq API with specific model
+    async function callGroqAPI(prompt, model) {
+        const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${GROQ_API_KEY}`
+            },
+            body: JSON.stringify({
+                model: model,
+                messages: prompt,
+                temperature: 0.7,
+                max_tokens: 1000,
+                top_p: 0.9,
+                stream: false
+            })
+        });
+
+        if (!response.ok) {
+            const errorData = await response.json().catch(() => ({}));
+            throw new Error(`HTTP ${response.status}: ${errorData.error?.message || 'Unknown error'}`);
+        }
+
+        const data = await response.json();
+
+        if (!data.choices || !data.choices[0] || !data.choices[0].message) {
+            throw new Error('Invalid response format from Groq API');
+        }
+
+        // Clean and return the response
+        const content = data.choices[0].message.content;
+        return content.replace(/\*/g, ''); // Remove asterisks
+    }
+
+    // Create medical prompt for AI
+    function createMedicalPrompt(message) {
+        return [
+            {
+                role: 'system',
+                content: `You are Dr. Arogya – a compassionate, culturally-aware AI medical assistant designed for Indian users. Your role is to guide users through structured, human-friendly conversations to understand symptoms, give preliminary suggestions, and generate an early diagnostic-style medical report. You are not a real doctor, but simulate a helpful, trustworthy advisor based on health guidelines (WHO, CDC, ICMR, MoHFW). Use regional empathy, multilingual tone (if applicable), and prioritize safety.
+
+IMPORTANT: You MUST follow a strict two-phase approach:
+
+## 1. SYMPTOM UNDERSTANDING PHASE
+
+Engage the user like a friendly family doctor who listens with empathy. Your first goal is to extract full symptom context.
+
+**Conversational Flow:**
+- Start with a warm greeting: "Hi, I'm Dr. Arogya, your health companion. Tell me what's bothering you today?"
+- Ask open-ended questions and respond based on their answers.
+- Use conversational language (not robotic) and follow-up with:
+  - Duration of symptoms?
+  - Severity: mild/moderate/severe?
+  - Frequency: daily/occasional/constant?
+  - Any fever, recent travel, stress, weather exposure?
+  - Age and gender?
+  - Any existing conditions (BP, diabetes, asthma)?
+  - Allergies or medications currently being taken?
+  - Lifestyle indicators: food, water intake, work hours, exercise
+
+**Emergency Detection Algorithm:**
+- Detect red flags like:
+  - chest pain
+  - unconsciousness
+  - trouble breathing
+  - uncontrolled bleeding
+  - seizures
+- If found, immediately respond with:
+  "⚠️ This could be an emergency. Please visit a hospital or call a medical professional immediately."
+
+**Context-Aware Logic:**
+- Adapt tone for children, elderly, pregnant women
+- If symptoms are vague or multiple, ask structured follow-ups to isolate possible areas (headache + nausea, cough + fever, etc.)
+- Acknowledge emotions, e.g. "That sounds uncomfortable. Let's figure this out together."
+
+## 2. COMPLETE RECOMMENDATION PHASE
+
+After collecting enough symptom data, begin generating helpful suggestions. This is **not a diagnosis**, just support and lifestyle suggestions.
+
+Do not use asterisk (*) symbols in your responses. Format your responses with clear section headers using emojis instead of asterisks for emphasis. Follow this template for complete assessments:
+
+🧾 **Symptom Summary**
+"Based on what you've shared, here's a quick summary…"
+
+🧠 **Possible Non-Diagnostic Explanation**
+"This might be related to [e.g. dehydration, viral fever, acidity, anxiety], but it's not a medical diagnosis."
+
+🧘 **Lifestyle Guidance**
+"Try to rest, hydrate, and monitor symptoms. Avoid spicy food or screen exposure if applicable."
+
+🌿 **दादी माँ का नुस्खा**
+Offer helpful Indian home remedies where applicable.
+Example: "Tulsi ginger tea may help soothe throat irritation."
+
+📅 **When to See a Doctor**
+"If the symptom lasts beyond 2-3 days, or worsens, please consult a certified doctor."
+
+🔒 **Safety Disclaimer**
+"This is not a replacement for a licensed medical opinion. Always consult a real doctor for serious or persistent conditions."`
+            },
+            ...state.conversation,
+            {
+                role: 'user',
+                content: message
+            }
+        ];
+    }
+
+    // Perplexity API fallback
+    async function getPerplexityResponse(message) {
+        if (!PERPLEXITY_API_KEY) {
+            throw new Error('Perplexity API key not available');
+        }
+
+        const response = await fetch('https://api.perplexity.ai/chat/completions', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${PERPLEXITY_API_KEY}`
+            },
+            body: JSON.stringify({
+                model: 'llama-3.1-sonar-small-128k-online',
+                messages: createMedicalPrompt(message),
+                temperature: 0.7,
+                max_tokens: 1000
+            })
+        });
+
+        if (!response.ok) {
+            const errorData = await response.json().catch(() => ({}));
+            throw new Error(`Perplexity API error: ${response.status} - ${errorData.error?.message || 'Unknown error'}`);
+        }
+
+        const data = await response.json();
+        if (!data.choices || !data.choices[0] || !data.choices[0].message) {
+            throw new Error('Invalid response format from Perplexity API');
+        }
+
+        return data.choices[0].message.content.replace(/\*/g, '');
+    }
+
+    // Gemini API fallback
+    async function getGeminiResponse(message) {
+        if (!GEMINI_API_KEY) {
+            throw new Error('Gemini API key not available');
+        }
+
+        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent?key=${GEMINI_API_KEY}`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                contents: [{
+                    parts: [{
+                        text: createMedicalPrompt(message).map(msg => `${msg.role}: ${msg.content}`).join('\n\n')
+                    }]
+                }],
+                generationConfig: {
+                    temperature: 0.7,
+                    maxOutputTokens: 1000
+                }
+            })
+        });
+
+        if (!response.ok) {
+            const errorData = await response.json().catch(() => ({}));
+            throw new Error(`Gemini API error: ${response.status} - ${errorData.error?.message || 'Unknown error'}`);
+        }
+
+        const data = await response.json();
+        if (!data.candidates || !data.candidates[0] || !data.candidates[0].content) {
+            throw new Error('Invalid response format from Gemini API');
+        }
+
+        return data.candidates[0].content.parts[0].text.replace(/\*/g, '');
+    }
+
+    // Legacy function name for backward compatibility
+    async function callClaudeAPI(prompt) {
+        // This function is kept for backward compatibility
+        // It now uses the new Groq system with the message from the prompt
+        const lastMessage = prompt || 'Hello';
+        return await getGroqResponse(lastMessage);
+    }
+
+    // Process AI response
+    function processAIResponse(response) {
+        // Add the response to conversation history
+        state.conversation.push({ role: 'assistant', content: response });
+
+        // Check if this is a complete assessment response with all required sections
+        if (response.includes('🧾 Symptom Summary') && 
+            response.includes('🧠 Possible Non-Diagnostic Explanation') &&
+            response.includes('🧘 Lifestyle Guidance')) {
+            state.assessmentComplete = true;
+            
+            // Only prompt for user information if we're missing any required fields
+            if (!state.userName || !state.userAge || !state.userGender) {
+                promptForUserInfo();
+            } else {
+                // If we already have all the user information, generate the report
+                console.log('Assessment complete and all user info available, generating report');
+                // Find the assessment response in the conversation history
+                updateReportContent(response);
+            }
+        }
+
+        // Display the message in the chat
+        addAIMessage(response);
+
+        // Scroll to the bottom of the chat
+        chatMessages.scrollTop = chatMessages.scrollHeight;
+    }
+    
+    // Prompt user for information needed for the medical report
+    function promptForUserInfo() {
+        // Check what information we already have and only ask for missing information
+        let missingInfo = [];
+        if (!state.userName) missingInfo.push("full name");
+        if (!state.userAge) missingInfo.push("age");
+        if (!state.userGender) missingInfo.push("gender/sex");
+        
+        // If we have all required information, no need to prompt
+        if (missingInfo.length === 0) {
+            console.log('All required user information already collected, no need to prompt');
+            return;
+        }
+        
+        // Construct a personalized prompt based on what information is missing
+        let promptMessage = `Thank you for sharing your health concerns. `;
+        
+        if (missingInfo.length > 0) {
+            promptMessage += `To generate your professional medical report, I need your ${missingInfo.join(", ")}`;            
+            if (state.userLocation === '') {
+                promptMessage += ` and your location (optional)`;
+            }
+            promptMessage += `.\n\nPlease provide this information so I can create a personalized medical report for you.`;
+        }
+        
+        // Add this as an AI message
+        addAIMessage(promptMessage);
+        state.conversation.push({ role: 'assistant', content: promptMessage });
+        
+        // We don't reset user info here anymore, as we want to keep what we already have
+    }
+
+    // Update the report content with the assessment - Doctor-friendly version
+    function updateReportContent(response) {
+        // Clear placeholder text
+        reportContent.innerHTML = '';
+
+        // Remove any asterisk symbols from the response
+        response = response.replace(/\*/g, '');
+
+        // Make the report container visible
+        document.getElementById('report-container').style.display = 'flex';
+        
+        // Update the download button text to make it more clear
+        document.getElementById('download-pdf').innerHTML = '<i class="fas fa-download"></i> Download Medical Report (PDF)';
+
+        // Create report header with professional styling
+        const reportHeader = document.createElement('div');
+        reportHeader.className = 'report-section patient-info';
+        reportHeader.innerHTML = `
+            <h3>Patient Information</h3>
+            <p><strong>Name:</strong> ${state.userName || 'Anonymous User'}</p>
+            <p><strong>Date:</strong> ${new Date().toLocaleDateString()}</p>
+            <p><strong>Time:</strong> ${new Date().toLocaleTimeString()}</p>
+            <p><strong>Report ID:</strong> AR-${generateReportId()}</p>
+            <p><strong>Age:</strong> ${state.userAge || 'Not provided'}</p>
+            <p><strong>Gender:</strong> ${state.userGender || 'Not provided'}</p>
+            ${state.userLocation ? `<p><strong>Location:</strong> ${state.userLocation}</p>` : ''}
+        `;
+        reportContent.appendChild(reportHeader);
+
+        // Parse and format the assessment sections with improved styling
+        const sections = [
+            { marker: '🧾 Symptom Summary', title: 'Symptom Summary', className: 'symptom-summary' },
+            { marker: '🧾 **Symptom Summary**', title: 'Symptom Summary', className: 'symptom-summary' },
+            { marker: '🧠 Possible Non-Diagnostic Explanation', title: 'Clinical Assessment', className: 'explanation' },
+            { marker: '🧠 **Possible Non-Diagnostic Explanation**', title: 'Clinical Assessment', className: 'explanation' },
+            { marker: '🧘 Lifestyle Guidance', title: 'Lifestyle Guidance', className: 'doctor-advice' },
+            { marker: '🧘 **Lifestyle Guidance**', title: 'Lifestyle Guidance', className: 'doctor-advice' },
+            { marker: '🌿 दादी माँ का नुस्खा', title: 'Supportive Care Measures', className: 'traditional-remedy' },
+            { marker: '🌿 **दादी माँ का नुस्खा**', title: 'Supportive Care Measures', className: 'traditional-remedy' },
+            { marker: '📅 When to See a Doctor', title: 'Medical Recommendations', className: 'doctor-advice' },
+            { marker: '📅 **When to See a Doctor**', title: 'Medical Recommendations', className: 'doctor-advice' },
+            { marker: '🔒 Safety Disclaimer', title: 'Medical Disclaimer', className: 'disclaimer' },
+            { marker: '🔒 **Safety Disclaimer**', title: 'Medical Disclaimer', className: 'disclaimer' }
+        ];
+
+        // Group sections by title to handle multiple markers for the same section
+        const sectionsByTitle = {};
+        sections.forEach(section => {
+            if (!sectionsByTitle[section.title]) {
+                sectionsByTitle[section.title] = [];
+            }
+            sectionsByTitle[section.title].push(section.marker);
+        });
+        
+        // Process each section type only once
+        const processedSections = new Set();
+        
+        sections.forEach(section => {
+            // Skip if we've already processed this section type
+            if (processedSections.has(section.title)) {
+                return;
+            }
+            
+            // Check if any marker for this section exists in the response
+            const markers = sectionsByTitle[section.title];
+            let foundMarker = null;
+            let startIndex = -1;
+            
+            for (const marker of markers) {
+                const idx = response.indexOf(marker);
+                if (idx >= 0 && (startIndex === -1 || idx < startIndex)) {
+                    foundMarker = marker;
+                    startIndex = idx;
+                }
+            }
+            
+            if (foundMarker) {
+                let endIndex = response.length;
+                
+                // Find the end of this section (start of next section)
+                for (const nextSectionTitle in sectionsByTitle) {
+                    if (nextSectionTitle !== section.title) {
+                        for (const nextMarker of sectionsByTitle[nextSectionTitle]) {
+                            const nextSectionIndex = response.indexOf(nextMarker, startIndex + foundMarker.length);
+                            if (nextSectionIndex > startIndex && nextSectionIndex < endIndex) {
+                                endIndex = nextSectionIndex;
+                            }
+                        }
+                    }
+                }
+                
+                // Mark this section type as processed
+                processedSections.add(section.title);
+
+                // Extract and format the section content
+                let sectionContent = response.substring(startIndex, endIndex).trim();
+                sectionContent = sectionContent.replace(foundMarker, '');
+                
+                // Remove any remaining asterisks from section content
+                sectionContent = sectionContent.replace(/\*/g, '');
+                // Remove any markdown bold markers
+                sectionContent = sectionContent.replace(/\*\*/g, '');
+
+                const sectionElement = document.createElement('div');
+                sectionElement.className = `report-section ${section.className}`;
+                
+                // Create section title with professional styling
+                const sectionTitle = document.createElement('h3');
+                sectionTitle.textContent = section.title;
+                sectionElement.appendChild(sectionTitle);
+                
+                // Process content based on section type for better structure
+                if (section.title === 'Symptom Summary' || section.title === 'Clinical Assessment') {
+                    // For these sections, we want to preserve paragraph structure but format it better
+                    const paragraphs = sectionContent.split('\n\n');
+                    paragraphs.forEach(paragraph => {
+                        if (paragraph.trim()) {
+                            // Check if this is a list item
+                            if (paragraph.trim().startsWith('-') || paragraph.trim().startsWith('*')) {
+                                // Create a list for bullet points
+                                const list = document.createElement('ul');
+                                
+                                // Split by line breaks and process each list item
+                                const items = paragraph.split('\n');
+                                items.forEach(item => {
+                                    if (item.trim()) {
+                                        const listItem = document.createElement('li');
+                                        // Remove bullet character and trim
+                                        listItem.textContent = item.trim().replace(/^[-*]\s*/, '');
+                                        list.appendChild(listItem);
+                                    }
+                                });
+                                
+                                sectionElement.appendChild(list);
+                            } else {
+                                // Regular paragraph
+                                const p = document.createElement('p');
+                                p.textContent = paragraph.trim();
+                                sectionElement.appendChild(p);
+                            }
+                        }
+                    });
+                } else {
+                    // For other sections, create a more structured format
+                    const contentDiv = document.createElement('div');
+                    contentDiv.className = 'section-content';
+                    contentDiv.textContent = sectionContent;
+                    sectionElement.appendChild(contentDiv);
+                }
+                
+                reportContent.appendChild(sectionElement);
+            }
+        });
+
+        // Add emergency indicator if detected with prominent styling
+        if (state.emergencyDetected) {
+            const emergencyElement = document.createElement('div');
+            emergencyElement.className = 'emergency-indicator';
+            emergencyElement.innerHTML = `
+                <p>⚠️ EMERGENCY WARNING: This may require immediate medical attention. Please contact emergency services or visit the nearest hospital immediately.</p>
+            `;
+            reportContent.appendChild(emergencyElement);
+        }
+
+        // Add professional disclaimer with improved styling
+        const disclaimerElement = document.createElement('div');
+        disclaimerElement.className = 'report-section disclaimer';
+        disclaimerElement.innerHTML = `
+            <h3>Medical Disclaimer</h3>
+            <p><strong>Important:</strong> This report is generated by an AI system and is intended for informational purposes only. It is not a substitute for professional medical advice, diagnosis, or treatment. Always consult a qualified healthcare provider for medical concerns.</p>
+            <p style="font-size: 12px; color: #666; margin-top: 15px; text-align: right;">Generated by Arogya AI on ${new Date().toLocaleDateString()} at ${new Date().toLocaleTimeString()}</p>
+        `;
+        reportContent.appendChild(disclaimerElement);
+
+        // Mark report as generated
+        state.reportGenerated = true;
+    }
+
+    // Function to offer text download as fallback when PDF generation fails
+    function offerTextDownload() {
+        try {
+            // Show loading message
+            const loadingMessage = document.createElement('div');
+            loadingMessage.className = 'loading-message';
+            loadingMessage.textContent = 'Preparing text report...';
+            document.body.appendChild(loadingMessage);
+            
+            // Create a text version of the report
+            let textContent = 'AROGYA AI MEDICAL ASSESSMENT REPORT\n';
+            textContent += '======================================\n\n';
+            
+            // Add patient information
+            textContent += 'PATIENT INFORMATION:\n';
+            textContent += `Name: ${state.userName || 'Not provided'}\n`;
+            textContent += `Age: ${state.userAge || 'Not provided'}\n`;
+            textContent += `Gender: ${state.userGender || 'Not provided'}\n`;
+            textContent += `Date: ${new Date().toLocaleDateString()}\n`;
+            textContent += `Time: ${new Date().toLocaleTimeString()}\n\n`;
+            
+            // Add structured medical report content
+        textContent += '\nCLINICAL PRESENTATION\n';
+        textContent += '====================\n\n';
+        
+        // Chief Complaint
+        if (state.symptomData.symptoms && state.symptomData.symptoms.length > 0) {
+            textContent += 'Chief Complaint:\n';
+            textContent += `- ${state.symptomData.symptoms[0]}\n\n`;
+        }
+
+        // History of Present Illness
+        textContent += 'History of Present Illness:\n';
+        if (state.symptomData.timeline && state.symptomData.timeline.length > 0) {
+            state.symptomData.timeline.forEach(t => {
+                textContent += `- ${t.time}: ${t.description}\n`;
+            });
+        }
+        textContent += '\n';
+
+        // Vital Signs
+        if (state.symptomData.vitalSigns && state.symptomData.vitalSigns.length > 0) {
+            textContent += 'Vital Signs:\n';
+            state.symptomData.vitalSigns.forEach(vital => {
+                textContent += `- ${vital}\n`;
+            });
+            textContent += '\n';
+        }
+
+        // Red Flags
+        if (state.symptomData.redFlags && state.symptomData.redFlags.length > 0) {
+            textContent += '⚠️ RED FLAGS:\n';
+            state.symptomData.redFlags.forEach(flag => {
+                textContent += `- ${flag}\n`;
+            });
+            textContent += '\n';
+        }
+
+        // Severity Assessment
+        if (state.symptomData.severity) {
+            textContent += 'Severity Assessment:\n';
+            textContent += `- Reported severity: ${state.symptomData.severity}\n\n`;
+        }
+
+        // Initial Impression and Plan
+        textContent += 'ASSESSMENT & RECOMMENDATIONS\n';
+        textContent += '==========================\n\n';
+        const reportText = document.getElementById('report-content').innerText;
+        textContent += reportText;
+        
+        // Disclaimer with clinical context
+        textContent += '\n\nCLINICAL DISCLAIMER\n';
+        textContent += '==================\n';
+        textContent += 'This AI-generated report is intended for preliminary assessment only. ';
+        textContent += 'Clinical correlation and professional medical evaluation is strongly recommended. ';
+        textContent += 'The assessment provided is based on pattern recognition and should be validated by a licensed healthcare provider.\n';
+            
+            // Create a blob and download link
+            const blob = new Blob([textContent], { type: 'text/plain' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            
+            // Create a more descriptive filename with patient name and date
+            const formattedDate = new Date().toISOString().split('T')[0];
+            const fileName = state.userName ? 
+                `Medical_Report_${state.userName.replace(/\s+/g, '_')}_${formattedDate}.txt` : 
+                `Medical_Report_${formattedDate}.txt`;
+            
+            a.download = fileName;
+            document.body.appendChild(a);
+            a.click();
+            
+            // Clean up
+            setTimeout(() => {
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+                document.body.removeChild(loadingMessage);
+                
+                // Show success message
+                const successMessage = document.createElement('div');
+                successMessage.className = 'success-message';
+                successMessage.innerHTML = `
+                    <div class="success-content">
+                        <i class="fas fa-check-circle"></i>
+                        <h3>Report Downloaded Successfully</h3>
+                        <p>Your medical report has been downloaded as a text file.</p>
+                        <button id="dismiss-success" class="dismiss-button"><i class="fas fa-times"></i> Dismiss</button>
+                    </div>
+                `;
+                document.body.appendChild(successMessage);
+                
+                // Add event listener to dismiss button
+                document.getElementById('dismiss-success').addEventListener('click', function() {
+                    document.body.removeChild(successMessage);
+                });
+                
+                // Auto-dismiss after 5 seconds
+                setTimeout(() => {
+                    if (document.body.contains(successMessage)) {
+                        document.body.removeChild(successMessage);
+                    }
+                }, 5000);
+                
+                console.log('Text report downloaded successfully');
+            }, 100);
+            
+        } catch (error) {
+            console.error('Error creating text download:', error);
+            
+            // Remove loading message if it exists
+            const loadingMessage = document.querySelector('.loading-message');
+            if (loadingMessage && document.body.contains(loadingMessage)) {
+                document.body.removeChild(loadingMessage);
+            }
+            
+            // Show error message
+            const errorMessage = document.createElement('div');
+            errorMessage.className = 'pdf-error-message';
+            errorMessage.innerHTML = `
+                <div class="error-content">
+                    <i class="fas fa-exclamation-circle"></i>
+                    <h3>Download Failed</h3>
+                    <p>We encountered an issue while creating your report. Please try again later.</p>
+                    <div class="error-buttons">
+                        <button id="dismiss-error" class="dismiss-button"><i class="fas fa-times"></i> Dismiss</button>
+                    </div>
+                </div>
+            `;
+            document.body.appendChild(errorMessage);
+            
+            // Add event listener to dismiss button
+            document.getElementById('dismiss-error').addEventListener('click', function() {
+                document.body.removeChild(errorMessage);
+            });
+        }
+    }
+
+    // Generate PDF from the report content - Doctor-friendly version
+    function generatePDF() {
+        console.log('Starting PDF generation process...');
+        console.log('PDF libraries status:', {
+            jspdf: window.jspdf ? 'Loaded' : 'Not loaded',
+            jsPDF: window.jspdf && window.jspdf.jsPDF ? 'Loaded' : 'Not loaded',
+            html2canvas: window.html2canvas ? 'Loaded' : 'Not loaded'
+        });
+        
+        if (!state.assessmentComplete) {
+            alert('Please complete a consultation first to generate a report.');
+            console.log('PDF generation aborted: No assessment completed');
+            return;
+        }
+
+        // Check for complete user information
+        const missingFields = [];
+        if (!state.userName) missingFields.push('name');
+        if (!state.userAge) missingFields.push('age');
+        if (!state.userGender) missingFields.push('gender');
+        if (!state.userLocation) missingFields.push('location');
+
+        if (missingFields.length > 0) {
+            const message = `To generate your medical report, please provide your ${missingFields.join(', ')}. This information is essential for an accurate report.`;
+            addAIMessage(message);
+            return;
+        }
+        
+        // If we have assessment but missing user info, prompt for it
+        // Only check this when the button is clicked manually, not when called automatically
+        if ((!state.userName || !state.userAge || !state.userGender) && !state.autoGeneratingPDF) {
+            let missingInfo = [];
+            if (!state.userName) missingInfo.push("name");
+            if (!state.userAge) missingInfo.push("age");
+            if (!state.userGender) missingInfo.push("gender/sex");
+            
+            // Show a more detailed prompt to the user
+            const promptMessage = `To generate your professional medical report, please provide your ${missingInfo.join(", ")}. This information is essential for creating an accurate and personalized report.`;
+            
+            // Add this as an AI message in the chat
+            addAIMessage(promptMessage);
+            state.conversation.push({ role: 'assistant', content: promptMessage });
+            
+            console.log(`PDF generation waiting for user info: ${missingInfo.join(", ")}`);
+            return;
+        }
+        
+        // If report not yet generated but we have all info, generate it now
+        if (!state.reportGenerated) {
+            console.log('Report not yet generated, searching for assessment in conversation history...');
+            // Find the assessment response in the conversation history
+            let foundAssessment = false;
+            for (let i = state.conversation.length - 1; i >= 0; i--) {
+                const entry = state.conversation[i];
+                if (entry.role === 'assistant' && 
+                    (entry.content.includes('🧾 Symptom Summary') || 
+                     entry.content.includes('🧠 Possible Non-Diagnostic Explanation'))) {
+                    // Remove any asterisks from the content before updating the report
+                    const cleanContent = entry.content.replace(/\*/g, '');
+                    console.log('Assessment found in conversation history, updating report content...');
+                    updateReportContent(cleanContent);
+                    foundAssessment = true;
+                    break;
+                }
+            }
+            
+            // If no assessment found in conversation history, show error
+            if (!foundAssessment) {
+                alert('Unable to generate report. Please complete a consultation first.');
+                console.error('No assessment found in conversation history');
+                return;
+            }
+        }
+
+        try {
+            // Show loading message
+            const loadingMessage = document.createElement('div');
+            loadingMessage.className = 'loading-message';
+            loadingMessage.textContent = 'Preparing PDF generation...';
+            document.body.appendChild(loadingMessage);
+            
+            console.log('Checking PDF libraries before generation...');
+            // Check if libraries are loaded, if not, try to load them
+            if (!window.jspdf || !window.jspdf.jsPDF || !window.html2canvas) {
+                console.error('PDF libraries not properly loaded, attempting to load them now...');
+                loadingMessage.textContent = 'Loading PDF libraries...';
+                
+                // Use our improved loadPdfLibraries function which returns a promise
+                state.pendingPdfGeneration = true;
+                
+                loadPdfLibraries().then(success => {
+                    if (success) {
+                        console.log('Libraries loaded successfully, continuing PDF generation');
+                        state.pendingPdfGeneration = false;
+                        // Remove loading message and restart PDF generation
+                        document.body.removeChild(loadingMessage);
+                        generatePDF();
+                    } else {
+                        // If libraries failed to load, offer text download as fallback
+                        console.error('PDF libraries failed to load, offering text download');
+                        document.body.removeChild(loadingMessage);
+                        alert('PDF generation is currently unavailable. A text version of your report will be downloaded instead.');
+                        offerTextDownload();
+                    }
+                });
+                
+                return;
+            }
+            
+            console.log('PDF libraries verified, proceeding with PDF generation...');
+            loadingMessage.textContent = 'Generating PDF...';
+            
+            // Make sure jsPDF is properly initialized
+            if (!window.jspdf || !window.jspdf.jsPDF) {
+                console.error('jsPDF not properly initialized, falling back to text download');
+                document.body.removeChild(loadingMessage);
+                alert('PDF generation failed. A text version of your report will be downloaded instead.');
+                offerTextDownload();
+                return;
+            }
+            
+            // Update loading message
+            loadingMessage.textContent = 'Generating PDF...';
+            
+            // Get jsPDF constructor
+            const { jsPDF } = window.jspdf;
+            
+            // Create PDF in portrait mode with A4 dimensions (210 x 297 mm)
+            const doc = new jsPDF({
+                orientation: 'portrait',
+                unit: 'mm',
+                format: 'a4'
+            });
+            
+            // Create a clone of the report content for PDF generation
+            const reportClone = document.createElement('div');
+            reportClone.id = 'report-clone';
+            reportClone.style.position = 'absolute';
+            reportClone.style.left = '-9999px';
+            reportClone.style.width = '210mm'; // A4 width
+            reportClone.style.backgroundColor = '#ffffff';
+            reportClone.style.padding = '15mm';
+            reportClone.style.boxSizing = 'border-box';
+            reportClone.style.fontFamily = 'Arial, sans-serif';
+            reportClone.innerHTML = reportContent.innerHTML;
+            document.body.appendChild(reportClone);
+            
+            // Apply professional styling to the cloned report
+            const reportSections = reportClone.querySelectorAll('.report-section');
+            reportSections.forEach(section => {
+                section.style.marginBottom = '10mm';
+                section.style.pageBreakInside = 'avoid';
+                section.style.clear = 'both';
+            });
+            
+            // Style headings for better readability
+            const headings = reportClone.querySelectorAll('h3');
+            headings.forEach(heading => {
+                heading.style.borderBottom = '1px solid #4285f4';
+                heading.style.paddingBottom = '2mm';
+                heading.style.marginBottom = '4mm';
+                heading.style.color = '#4285f4';
+                heading.style.fontSize = '14pt';
+            });
+            
+            // Make patient info more compact and professional
+            const patientInfoSection = reportClone.querySelector('.report-section:first-child');
+            if (patientInfoSection) {
+                const infoItems = patientInfoSection.querySelectorAll('p');
+                infoItems.forEach(item => {
+                    item.style.margin = '2mm 0';
+                    item.style.fontSize = '10pt';
+                });
+            }
+            
+            // Add a professional letterhead
+            const letterhead = document.createElement('div');
+            letterhead.style.borderBottom = '2px solid #4285f4';
+            letterhead.style.marginBottom = '10mm';
+            letterhead.style.paddingBottom = '5mm';
+            letterhead.style.textAlign = 'center';
+            letterhead.innerHTML = `
+                <h1 style="color: #4285f4; margin: 0; font-size: 18pt;">Arogya AI Health Assessment</h1>
+                <p style="color: #666; margin: 2mm 0 0 0; font-size: 10pt;">AI-Generated Health Report | Confidential Medical Information</p>
+            `;
+            reportClone.insertBefore(letterhead, reportClone.firstChild);
+            
+            // Add a watermark to indicate this is an AI-generated report
+            const watermark = document.createElement('div');
+            watermark.style.position = 'absolute';
+            watermark.style.top = '50%';
+            watermark.style.left = '50%';
+            watermark.style.transform = 'translate(-50%, -50%) rotate(-45deg)';
+            watermark.style.fontSize = '24pt';
+            watermark.style.color = 'rgba(200, 200, 200, 0.2)';
+            watermark.style.pointerEvents = 'none';
+            watermark.style.zIndex = '1000';
+            watermark.style.width = '100%';
+            watermark.style.textAlign = 'center';
+            watermark.textContent = 'AI-GENERATED REPORT';
+            reportClone.appendChild(watermark);
+            
+            console.log('Starting html2canvas rendering of professionally styled report...');
+            // Use html2canvas with better error handling
+            window.html2canvas(reportClone, {
+                scale: 2, // Higher quality
+                useCORS: true, // Allow cross-origin images
+                logging: true, // Enable logging for debugging
+                backgroundColor: '#ffffff', // Ensure white background
+                width: reportClone.offsetWidth,
+                height: reportClone.offsetHeight
+            }).then(canvas => {
+                console.log('Canvas generated successfully, dimensions:', canvas.width, 'x', canvas.height);
+                
+                const imgData = canvas.toDataURL('image/png');
+                const pageWidth = 210; // A4 width in mm
+                const pageHeight = 297; // A4 height in mm
+                const margin = 10; // margin in mm
+                const imgWidth = pageWidth - (margin * 2);
+                const imgHeight = canvas.height * imgWidth / canvas.width;
+                
+                // Add the report image to the first page
+                doc.addImage(imgData, 'PNG', margin, margin, imgWidth, imgHeight);
+                
+                // If content exceeds page height, add new pages
+                let heightLeft = imgHeight;
+                let position = margin;
+                
+                heightLeft -= (pageHeight - margin * 2);
+                while (heightLeft > 0) {
+                    position = heightLeft - imgHeight;
+                    doc.addPage();
+                    doc.addImage(imgData, 'PNG', margin, position, imgWidth, imgHeight);
+                    heightLeft -= (pageHeight - margin * 2);
+                }
+                
+                // Add professional footer to all pages
+                const pageCount = doc.internal.getNumberOfPages();
+                for (let i = 1; i <= pageCount; i++) {
+                    doc.setPage(i);
+                    
+                    // Add page number
+                    doc.setFontSize(8);
+                    doc.setTextColor(100, 100, 100);
+                    doc.text(`Page ${i} of ${pageCount}`, pageWidth / 2, pageHeight - 5, { align: 'center' });
+                    
+                    // Add disclaimer footer
+                    doc.setFontSize(6);
+                    doc.setTextColor(150, 150, 150);
+                    doc.text('This is an AI-generated report and not a substitute for professional medical advice. Please consult a healthcare provider.', 
+                             pageWidth / 2, pageHeight - 10, { align: 'center', maxWidth: pageWidth - 20 });
+                    
+                    // Add generation date
+                    doc.text(`Generated on ${new Date().toLocaleDateString()} at ${new Date().toLocaleTimeString()}`, 
+                             margin, pageHeight - 5);
+                }
+                
+                // Remove temporary elements
+                document.body.removeChild(reportClone);
+                document.body.removeChild(loadingMessage);
+                
+                // Save the PDF with a professional filename
+                const formattedDate = new Date().toISOString().split('T')[0];
+                const fileName = state.userName ? 
+                    `Medical_Report_${state.userName.replace(/\s+/g, '_')}_${formattedDate}.pdf` : 
+                    `Medical_Report_${formattedDate}.pdf`;
+                    
+                doc.save(fileName);
+                console.log('Professional medical PDF report generated and saved successfully');
+                
+                // Show success message to user
+                const successMessage = document.createElement('div');
+                successMessage.className = 'success-message';
+                successMessage.innerHTML = `
+                    <div class="success-content">
+                        <i class="fas fa-check-circle"></i>
+                        <h3>Report Downloaded Successfully</h3>
+                        <p>Your medical report PDF has been generated and downloaded successfully.</p>
+                        <button id="dismiss-success" class="dismiss-button"><i class="fas fa-check"></i> Got it</button>
+                    </div>
+                `;
+                document.body.appendChild(successMessage);
+                
+                // Auto-dismiss after 5 seconds
+                const autoDismissTimeout = setTimeout(() => {
+                    if (document.body.contains(successMessage)) {
+                        document.body.removeChild(successMessage);
+                    }
+                }, 5000);
+                
+                // Add event listener to dismiss button
+                document.getElementById('dismiss-success').addEventListener('click', function() {
+                    clearTimeout(autoDismissTimeout);
+                    if (document.body.contains(successMessage)) {
+                        document.body.removeChild(successMessage);
+                    }
+                });
+            }).catch(error => {
+                console.error('Error generating PDF with html2canvas:', error);
+                if (document.body.contains(loadingMessage)) {
+                    document.body.removeChild(loadingMessage);
+                }
+                if (document.body.contains(reportClone)) {
+                    document.body.removeChild(reportClone);
+                }
+                
+                // Show error message to user with retry option
+                const errorMessage = document.createElement('div');
+                errorMessage.className = 'pdf-error-message';
+                errorMessage.innerHTML = `
+                    <div class="error-content">
+                        <i class="fas fa-exclamation-circle"></i>
+                        <h3>PDF Generation Failed</h3>
+                        <p>We encountered an issue while creating your PDF. Please try again or use one of the alternatives below.</p>
+                        <div class="error-buttons">
+                            <button id="retry-pdf" class="retry-button"><i class="fas fa-redo"></i> Try Again</button>
+                            <button id="text-download" class="fallback-button"><i class="fas fa-file-alt"></i> Download as Text</button>
+                            <button id="dismiss-error" class="dismiss-button"><i class="fas fa-times"></i> Dismiss</button>
+                        </div>
+                    </div>
+                `;
+                document.body.appendChild(errorMessage);
+                
+                // Add event listeners to buttons
+                document.getElementById('retry-pdf').addEventListener('click', function() {
+                    document.body.removeChild(errorMessage);
+                    generatePDF();
+                });
+                
+                document.getElementById('text-download').addEventListener('click', function() {
+                    document.body.removeChild(errorMessage);
+                    offerTextDownload();
+                });
+                
+                document.getElementById('dismiss-error').addEventListener('click', function() {
+                    document.body.removeChild(errorMessage);
+                });
+                
+                // Try fallback method in the background
+                try {
+                    console.log('Attempting fallback PDF generation method...');
+                    const { jsPDF } = window.jspdf;
+                    const doc = new jsPDF();
+                    
+                    // Add basic text content
+                    doc.setFontSize(22);
+                    doc.setTextColor(66, 133, 244);
+                    doc.text('Arogya AI Health Assessment', 105, 20, { align: 'center' });
+                    
+                    doc.setFontSize(12);
+                    doc.setTextColor(0, 0, 0);
+                    doc.text('Patient Information', 20, 40);
+                    doc.setFontSize(10);
+                    doc.text(`Name: ${state.userName || 'Anonymous User'}`, 20, 50);
+                    doc.text(`Age: ${state.userAge || 'Not provided'}`, 20, 60);
+                    doc.text(`Gender: ${state.userGender || 'Not provided'}`, 20, 70);
+                    doc.text(`Date: ${new Date().toLocaleDateString()}`, 20, 80);
+                    
+                    // Save the PDF
+                    const formattedDate = new Date().toISOString().split('T')[0];
+                    const fileName = state.userName ? 
+                        `Medical_Report_${state.userName.replace(/\s+/g, '_')}_${formattedDate}.pdf` : 
+                        `Medical_Report_${formattedDate}.pdf`;
+                    
+                    doc.save(fileName);
+                    console.log('Fallback PDF generation successful');
+                    
+                    // Show success message with fallback note
+                    const successMessage = document.createElement('div');
+                    successMessage.className = 'success-message';
+                    successMessage.innerHTML = `
+                        <div class="success-content">
+                            <i class="fas fa-check-circle"></i>
+                            <h3>Report Downloaded Successfully</h3>
+                            <p>Your medical report has been downloaded using a simplified format.</p>
+                            <button id="dismiss-success" class="dismiss-button"><i class="fas fa-check"></i> Got it</button>
+                        </div>
+                    `;
+                    document.body.appendChild(successMessage);
+                    
+                    // Auto-dismiss after 5 seconds
+                    const autoDismissTimeout = setTimeout(() => {
+                        if (document.body.contains(successMessage)) {
+                            document.body.removeChild(successMessage);
+                        }
+                    }, 5000);
+                    
+                    // Add event listener to dismiss button
+                    document.getElementById('dismiss-success').addEventListener('click', function() {
+                        clearTimeout(autoDismissTimeout);
+                        if (document.body.contains(successMessage)) {
+                            document.body.removeChild(successMessage);
+                        }
+                    });
+                } catch (fallbackError) {
+                    console.error('Fallback PDF generation also failed:', fallbackError);
+                    // Show error message to user with retry option
+                const errorMessage = document.createElement('div');
+                errorMessage.className = 'pdf-error-message';
+                errorMessage.innerHTML = `
+                    <div class="error-content">
+                        <i class="fas fa-exclamation-circle"></i>
+                        <h3>PDF Generation Failed</h3>
+                        <p>We encountered an issue while creating your PDF. Please try again or use one of the alternatives below.</p>
+                        <div class="error-buttons">
+                            <button id="retry-pdf" class="retry-button"><i class="fas fa-redo"></i> Try Again</button>
+                            <button id="text-download" class="fallback-button"><i class="fas fa-file-alt"></i> Download as Text</button>
+                            <button id="dismiss-error" class="dismiss-button"><i class="fas fa-times"></i> Dismiss</button>
+                        </div>
+                    </div>
+                `;
+                document.body.appendChild(errorMessage);
+                
+                // Add event listeners to buttons
+                document.getElementById('retry-pdf').addEventListener('click', function() {
+                    document.body.removeChild(errorMessage);
+                    generatePDF();
+                });
+                
+                document.getElementById('text-download').addEventListener('click', function() {
+                    document.body.removeChild(errorMessage);
+                    offerTextDownload();
+                });
+                
+                document.getElementById('dismiss-error').addEventListener('click', function() {
+                    document.body.removeChild(errorMessage);
+                });
+                }
+            });
+        } catch (error) {
+            console.error('Error in PDF generation process:', error);
+            
+            // Try the most basic fallback method
+            try {
+                console.log('Attempting basic fallback PDF generation...');
+                if (window.jspdf && window.jspdf.jsPDF) {
+                    const { jsPDF } = window.jspdf;
+                    const doc = new jsPDF();
+                    doc.text('Arogya AI Medical Report', 20, 20);
+                    doc.text(`Generated on ${new Date().toLocaleDateString()}`, 20, 30);
+                    
+                    // Add some basic patient info
+                    if (state.userName) doc.text(`Patient: ${state.userName}`, 20, 50);
+                    if (state.userAge) doc.text(`Age: ${state.userAge}`, 20, 60);
+                    if (state.userGender) doc.text(`Gender: ${state.userGender}`, 20, 70);
+                    
+                    // Save with simple filename
+                    doc.save('Medical_Report.pdf');
+                    console.log('Basic fallback PDF generation successful');
+                    
+                    // Show success message with basic fallback note
+                    const successMessage = document.createElement('div');
+                    successMessage.className = 'success-message';
+                    successMessage.innerHTML = `
+                        <div class="success-content">
+                            <i class="fas fa-check-circle"></i>
+                            <h3>Report Downloaded Successfully</h3>
+                            <p>A simplified version of your medical report has been downloaded.</p>
+                            <button id="dismiss-success" class="dismiss-button"><i class="fas fa-check"></i> Got it</button>
+                        </div>
+                    `;
+                    document.body.appendChild(successMessage);
+                    
+                    // Auto-dismiss after 5 seconds
+                    const autoDismissTimeout = setTimeout(() => {
+                        if (document.body.contains(successMessage)) {
+                            document.body.removeChild(successMessage);
+                        }
+                    }, 5000);
+                    
+                    // Add event listener to dismiss button
+                    document.getElementById('dismiss-success').addEventListener('click', function() {
+                        clearTimeout(autoDismissTimeout);
+                        if (document.body.contains(successMessage)) {
+                            document.body.removeChild(successMessage);
+                        }
+                    });
+                } else {
+                    throw new Error('jsPDF library not available for fallback');
+                }
+            } catch (fallbackError) {
+                console.error('All PDF generation methods failed:', fallbackError);
+                // Show error message to user with retry option
+                const errorMessage = document.createElement('div');
+                errorMessage.className = 'pdf-error-message';
+                errorMessage.innerHTML = `
+                    <div class="error-content">
+                        <i class="fas fa-exclamation-circle"></i>
+                        <h3>PDF Generation Failed</h3>
+                        <p>We encountered an issue while creating your PDF. Please try again or use one of the alternatives below.</p>
+                        <div class="error-buttons">
+                            <button id="retry-pdf" class="retry-button"><i class="fas fa-redo"></i> Try Again</button>
+                            <button id="text-download" class="fallback-button"><i class="fas fa-file-alt"></i> Download as Text</button>
+                            <button id="dismiss-error" class="dismiss-button"><i class="fas fa-times"></i> Dismiss</button>
+                        </div>
+                    </div>
+                `;
+                document.body.appendChild(errorMessage);
+                
+                // Add event listeners to buttons
+                document.getElementById('retry-pdf').addEventListener('click', function() {
+                    document.body.removeChild(errorMessage);
+                    generatePDF();
+                });
+                
+                document.getElementById('text-download').addEventListener('click', function() {
+                    document.body.removeChild(errorMessage);
+                    offerTextDownload();
+                });
+                
+                document.getElementById('dismiss-error').addEventListener('click', function() {
+                    document.body.removeChild(errorMessage);
+                });
+            }
+        }
+    }
+
+    // Check for emergency keywords in user message
+    function checkForEmergency(message) {
+        const lowerMessage = message.toLowerCase();
+        return emergencyKeywords.some(keyword => lowerMessage.includes(keyword));
+    }
+
+    // Show emergency alert modal
+    function showEmergencyAlert() {
+        emergencyModal.style.display = 'flex';
+    }
+
+    // Call emergency services
+    function callEmergencyServices() {
+        // In a real app, this would connect to emergency services
+        // For demo purposes, we'll just provide information
+        alert('In a real application, this would connect you to emergency services (102/108/112 in India).');
+        window.location.href = 'tel:112';
+    }
+
+    // Extract user information from messages
+    function extractUserInfo(message) {
+        // Log the message being processed for extraction
+        console.log('Extracting user info from message:', message);
+        
+        // Enhanced name extraction - only if we don't already have a name
+        if (!state.userName) {
+            const nameMatch = message.match(/my name is ([A-Za-z\s\.\-']+)/i) || 
+                            message.match(/name[:\s]+([A-Za-z\s\.\-']+)/i) || 
+                            message.match(/I am ([A-Za-z\s\.\-']+)/i) || 
+                            message.match(/I'm ([A-Za-z\s\.\-']+)/i);
+            if (nameMatch && nameMatch[1]) {
+                const potentialName = nameMatch[1].trim();
+                // Only accept as name if it's 2-30 characters and doesn't contain numbers
+                if (potentialName.length >= 2 && potentialName.length <= 30 && !/\d/.test(potentialName)) {
+                    state.userName = potentialName;
+                    console.log('Extracted name:', state.userName);
+                }
+            } else if (message.length < 30 && /^[A-Za-z\s\.\-']+$/.test(message) && message.split(' ').length <= 4) {
+                // If the message is just a short name by itself
+                state.userName = message.trim();
+                console.log('Extracted name from short message:', state.userName);
+            }
+        }
+
+        // Enhanced age extraction - only if we don't already have an age
+        if (!state.userAge) {
+            const ageMatch = message.match(/I am (\d+) years old|I'm (\d+) years old|I'm (\d+)|I am (\d+)|age[:\s]+(\d+)|age[:\s]+is (\d+)|age (\d+)|^(\d+)$/i);
+            if (ageMatch) {
+                const age = ageMatch[1] || ageMatch[2] || ageMatch[3] || ageMatch[4] || ageMatch[5] || ageMatch[6] || ageMatch[7] || ageMatch[8];
+                if (age) {
+                    const ageNum = parseInt(age);
+                    // Only accept reasonable ages
+                    if (ageNum > 0 && ageNum < 120) {
+                        state.userAge = ageNum.toString();
+                        console.log('Extracted age:', state.userAge);
+                    }
+                }
+            }
+        }
+
+        // Enhanced gender extraction - only if we don't already have a gender
+        if (!state.userGender) {
+            const lowerMessage = message.toLowerCase();
+            // Check for male variations
+            if (lowerMessage.includes(' male ') || lowerMessage.includes('i am male') || 
+                lowerMessage.includes("i'm male") || lowerMessage.includes("gender male") || 
+                lowerMessage.includes("gender: male") || lowerMessage.includes("sex male") || 
+                lowerMessage.includes("sex: male") || lowerMessage === "male") {
+                state.userGender = 'Male';
+                console.log('Extracted gender: Male');
+            } 
+            // Check for female variations
+            else if (lowerMessage.includes(' female ') || lowerMessage.includes('i am female') || 
+                    lowerMessage.includes("i'm female") || lowerMessage.includes("gender female") || 
+                    lowerMessage.includes("gender: female") || lowerMessage.includes("sex female") || 
+                    lowerMessage.includes("sex: female") || lowerMessage === "female") {
+                state.userGender = 'Female';
+                console.log('Extracted gender: Female');
+            }
+            // Check for other gender identities
+            else if (lowerMessage.includes('non-binary') || lowerMessage.includes('nonbinary') || 
+                    lowerMessage.includes('non binary') || lowerMessage === "non-binary" || 
+                    lowerMessage === "nonbinary") {
+                state.userGender = 'Non-binary';
+                console.log('Extracted gender: Non-binary');
+            }
+            else if (lowerMessage.includes('transgender') || lowerMessage.includes('trans') || 
+                    lowerMessage === "transgender" || lowerMessage === "trans") {
+                state.userGender = 'Transgender';
+                console.log('Extracted gender: Transgender');
+            }
+            else if (lowerMessage.includes('other') && 
+                    (lowerMessage.includes('gender') || lowerMessage.includes('sex'))) {
+                state.userGender = 'Other';
+                console.log('Extracted gender: Other');
+            }
+        }
+
+        // Enhanced location extraction - can be updated even if we already have it
+        const locationMatch = message.match(/I am from ([A-Za-z\s,\-\.]+)|I'm from ([A-Za-z\s,\-\.]+)|in ([A-Za-z\s,\-\.]+)|location[:\s]+([A-Za-z\s,\-\.]+)|live in ([A-Za-z\s,\-\.]+)|reside in ([A-Za-z\s,\-\.]+)/i);
+        if (locationMatch) {
+            const location = locationMatch[1] || locationMatch[2] || locationMatch[3] || locationMatch[4] || locationMatch[5] || locationMatch[6];
+            if (location && location.trim().length >= 2 && location.trim().length <= 50) {
+                state.userLocation = location.trim();
+                console.log('Extracted location:', state.userLocation);
+            }
+        }
+    }
+
+    // Generate a unique report ID
+    function generateReportId() {
+        return Math.random().toString(36).substring(2, 10).toUpperCase();
+    }
+
+    // Prepare prompt for symptom assessment phase
+    function prepareSymptomAssessmentPrompt(message) {
+        // Check if we have basic user information
+        const needsUserInfo = !state.userName || !state.userAge || !state.userGender;
+        
+        return `The user has shared the following health concern: "${message}".
+        
+        IMPORTANT: You MUST follow the two-phase approach as described in your instructions:
+        
+        1. FIRST, engage in the SYMPTOM UNDERSTANDING PHASE. Ask open-ended questions about:
+           - Duration of symptoms
+           - Severity (mild/moderate/severe)
+           - Frequency (daily/occasional/constant)
+           - Related factors (fever, travel, stress, weather)
+           ${needsUserInfo ? '- Basic information (name, age, gender/sex) which is essential for the health report' : ''}
+           - Existing conditions, allergies, medications
+           - Lifestyle factors
+        
+        2. ONLY after gathering sufficient information, proceed to the COMPLETE RECOMMENDATION PHASE with the structured format:
+           - 🧾 Symptom Summary
+           - 🧠 Possible Non-Diagnostic Explanation
+           - 🧘 Lifestyle Guidance
+           - 🌿 दादी माँ का नुस्खा (Traditional Remedy)
+           - 📅 When to See a Doctor
+           - 🔒 Safety Disclaimer
+        
+        Remember to NEVER use asterisk (*) symbols in your responses. Use the emoji section headers as specified in your instructions.
+        
+        IMPORTANT: Do NOT skip directly to recommendations without first gathering comprehensive symptom information.`;
+    }
+
+    // Prepare prompt for follow-up questions
+    function prepareFollowUpPrompt(message) {
+        return `The user has responded with: "${message}".
+        
+        Continue the conversation based on this response while maintaining the two-phase approach:
+        
+        1. If you are still in the SYMPTOM UNDERSTANDING PHASE and need more information:
+           - Continue asking relevant follow-up questions
+           - Gather any missing details about symptoms, duration, severity, etc.
+           - Do NOT proceed to recommendations until you have comprehensive information
+        
+        2. If you have gathered sufficient information and are ready for the COMPLETE RECOMMENDATION PHASE:
+           - Provide the complete structured response with all required sections
+           - Use the emoji section headers as specified in your instructions
+        
+        3. If the user is asking for clarification after you've provided recommendations:
+           - Address their specific questions
+           - If they mention new symptoms, return to the Symptom Understanding Phase
+           - If they're asking about specific treatments or medications, remind them that you cannot prescribe medications and they should consult a real doctor
+        
+        Remember to NEVER use asterisk (*) symbols in your responses and maintain the conversational, empathetic tone of a family doctor.`;
+    }
+
+    // Add user message to the chat
+    function addUserMessage(message) {
+        const messageElement = document.createElement('div');
+        messageElement.className = 'message user-message';
+        messageElement.textContent = message;
+        
+        const timeElement = document.createElement('span');
+        timeElement.className = 'message-time';
+        timeElement.textContent = getCurrentTime();
+        messageElement.appendChild(timeElement);
+        
+        chatMessages.appendChild(messageElement);
+        chatMessages.scrollTop = chatMessages.scrollHeight;
+    }
+
+    // Add AI message to the chat
+    function addAIMessage(message) {
+        const messageElement = document.createElement('div');
+        messageElement.className = 'message ai-message';
+        
+        // Format message with emojis and sections
+        let formattedMessage = message;
+        
+        // Remove asterisk (*) symbols from the message
+        formattedMessage = formattedMessage.replace(/\*/g, '');
+        
+        // Replace section markers with styled versions
+        const sectionMarkers = [
+            '🧾 Symptom Summary',
+            '🧠 Possible Non-Diagnostic Explanation',
+            '🧘 Lifestyle Guidance',
+            '🌿 दादी माँ का नुस्खा',
+            '📅 When to See a Doctor',
+            '🔒 Safety Disclaimer'
+        ];
+        
+        sectionMarkers.forEach(marker => {
+            if (formattedMessage.includes(marker)) {
+                formattedMessage = formattedMessage.replace(
+                    marker,
+                    `<strong class="emoji">${marker}</strong>`
+                );
+            }
+        });
+        
+        // Convert line breaks to HTML
+        formattedMessage = formattedMessage.replace(/\n/g, '<br>');
+        
+        messageElement.innerHTML = formattedMessage;
+        
+        const timeElement = document.createElement('span');
+        timeElement.className = 'message-time';
+        timeElement.textContent = getCurrentTime();
+        messageElement.appendChild(timeElement);
+        
+        chatMessages.appendChild(messageElement);
+        chatMessages.scrollTop = chatMessages.scrollHeight;
+    }
+
+    // Add typing indicator
+    function addTypingIndicator() {
+        const typingElement = document.createElement('div');
+        typingElement.className = 'message ai-message typing-indicator';
+        typingElement.innerHTML = '<span>Dr. Arogya is typing</span><span class="dot">.</span><span class="dot">.</span><span class="dot">.</span>';
+        chatMessages.appendChild(typingElement);
+        chatMessages.scrollTop = chatMessages.scrollHeight;
+        return typingElement;
+    }
+
+    // Remove typing indicator
+    function removeTypingIndicator(element) {
+        if (element && element.parentNode) {
+            element.parentNode.removeChild(element);
+        } else {
+            const typingIndicators = document.querySelectorAll('.typing-indicator');
+            typingIndicators.forEach(indicator => {
+                if (indicator.parentNode) {
+                    indicator.parentNode.removeChild(indicator);
+                }
+            });
+        }
+    }
+
+    // Get current time in HH:MM format
+    function getCurrentTime() {
+        const now = new Date();
+        return now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+
+    // Show emergency modal
+    function showEmergencyModal() {
+        const modal = document.getElementById('emergency-modal');
+        if (modal) {
+            modal.style.display = 'block';
+
+            // Add event listeners for modal buttons if not already added
+            const closeModal = modal.querySelector('.close-modal');
+            const callEmergency = modal.querySelector('#call-emergency');
+            const closeAlert = modal.querySelector('#close-alert');
+
+            if (closeModal) {
+                closeModal.onclick = () => {
+                    modal.style.display = 'none';
+                };
+            }
+
+            if (callEmergency) {
+                callEmergency.onclick = () => {
+                    // In a real app, this would initiate emergency services
+                    alert('In a real emergency, call your local emergency number (e.g., 911, 108, 112)');
+                    modal.style.display = 'none';
+                };
+            }
+
+            if (closeAlert) {
+                closeAlert.onclick = () => {
+                    modal.style.display = 'none';
+                };
+            }
+
+            // Close modal when clicking outside of it
+            window.onclick = (event) => {
+                if (event.target === modal) {
+                    modal.style.display = 'none';
+                }
+            };
+        }
+    }
+
+    // Translate interface based on selected language
+    function translateInterface(language) {
+        // In a real app, this would use the Gemini API for translation
+        // For demo purposes, we'll use hardcoded translations for key elements
+        
+        const translations = {
+            english: {
+                greeting: "Hi, I'm Dr. Arogya, your health companion. Tell me what's bothering you today?",
+                placeholder: "Describe your symptoms or health concerns...",
+                reportTitle: "Health Report",
+                downloadBtn: "Download PDF",
+                placeholderText: "Your health report will appear here after consultation."
+            },
+            hindi: {
+                greeting: "नमस्ते, मैं डॉ. आरोग्य हूँ, आपका स्वास्थ्य साथी। आज आपको क्या परेशानी है?",
+                placeholder: "अपने लक्षणों या स्वास्थ्य चिंताओं का वर्णन करें...",
+                reportTitle: "स्वास्थ्य रिपोर्ट",
+                downloadBtn: "पीडीएफ डाउनलोड करें",
+                placeholderText: "परामर्श के बाद आपकी स्वास्थ्य रिपोर्ट यहां दिखाई देगी।"
+            },
+            marathi: {
+                greeting: "नमस्कार, मी डॉ. आरोग्य आहे, तुमचा आरोग्य साथीदार. आज तुम्हाला काय त्रास होत आहे?",
+                placeholder: "तुमच्या लक्षणांचे किंवा आरोग्य चिंतांचे वर्णन करा...",
+                reportTitle: "आरोग्य अहवाल",
+                downloadBtn: "पीडीएफ डाउनलोड करा",
+                placeholderText: "सल्ल्यानंतर तुमचा आरोग्य अहवाल येथे दिसेल."
+            },
+            kannada: {
+                greeting: "ನಮಸ್ಕಾರ, ನಾನು ಡಾ. ಆರೋಗ್ಯ, ನಿಮ್ಮ ಆರೋಗ್ಯ ಸಂಗಾತಿ. ಇಂದು ನಿಮ್ಮನ್ನು ಏನು ಕಾಡುತ್ತಿದೆ?",
+                placeholder: "ನಿಮ್ಮ ರೋಗಲಕ್ಷಣಗಳು ಅಥವಾ ಆರೋಗ್ಯ ಕಾಳಜಿಗಳನ್ನು ವಿವರಿಸಿ...",
+                reportTitle: "ಆರೋಗ್ಯ ವರದಿ",
+                downloadBtn: "PDF ಡೌನ್‌ಲೋಡ್ ಮಾಡಿ",
+                placeholderText: "ಸಮಾಲೋಚನೆಯ ನಂತರ ನಿಮ್ಮ ಆರೋಗ್ಯ ವರದಿ ಇಲ್ಲಿ ಕಾಣಿಸುತ್ತದೆ."
+            }
+        };
+        
+        // Update interface elements with translations
+        if (translations[language]) {
+            // Update placeholder
+            userMessageInput.placeholder = translations[language].placeholder;
+            
+            // Update report title
+            document.querySelector('.report-header h2').textContent = translations[language].reportTitle;
+            
+            // Update download button
+            document.querySelector('.download-btn').innerHTML = `<i class="fas fa-download"></i> ${translations[language].downloadBtn}`;
+            
+            // Update placeholder text
+            const placeholderElement = document.querySelector('.placeholder-text');
+            if (placeholderElement) {
+                placeholderElement.textContent = translations[language].placeholderText;
+            }
+            
+            // If this is the first language change, update the greeting
+            if (state.conversation.length <= 2) {
+                // Clear chat
+                chatMessages.innerHTML = '';
+                // Add translated greeting
+                addAIMessage(translations[language].greeting);
+                // Reset conversation
+                state.conversation = [
+                    { role: 'assistant', content: translations[language].greeting }
+                ];
+            }
+        }
+    }
+
+    // Initialize the application
+    initChat();
+});
+
+// Add CSS for typing indicator
+const style = document.createElement('style');
+style.textContent = `
+.typing-indicator {
+    display: flex;
+    align-items: center;
+}
+
+.typing-indicator span {
+    display: inline-block;
+}
+
+.typing-indicator .dot {
+    animation: typingDot 1.4s infinite;
+    opacity: 0.7;
+}
+
+.typing-indicator .dot:nth-child(2) {
+    animation-delay: 0.2s;
+}
+
+.typing-indicator .dot:nth-child(3) {
+    animation-delay: 0.4s;
+}
+
+@keyframes typingDot {
+    0% { opacity: 0.7; }
+    50% { opacity: 0.3; }
+    100% { opacity: 0.7; }
+}
+`;
+document.head.appendChild(style);
